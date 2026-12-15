@@ -65,6 +65,8 @@ GlucoseML_benchmark/
 │
 ├── TiRex-2/                       # TiRex-2 (NXAI, xLSTM)
 │   ├── predict_glucose_multiwindow_tirex-2_zeroshot.py
+│   ├── predict_glucose_multiwindow_tirex-2_fullshot.py
+│   ├── predict_glucose_multiwindow_tirex-2_fewshot.py
 │   ├── tirex2_common.py
 │   ├── requirements.txt
 │   └── tirex-2.md                 # Implementation guide

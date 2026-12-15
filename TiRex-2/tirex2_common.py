@@ -2,7 +2,7 @@
 
 Data loading (CSV or HuggingFace), gap-aware sliding windows, batched quantile forecasts,
 metrics (RMSE, MAE, prediction interval coverage and width) and a CSV cache of completed results.
-Each evaluation script, e.g. ``predict_glucose_multiwindow_tirex-2_zeroshot.py``, builds on this module.
+Each evaluation script (``predict_glucose_multiwindow_tirex-2_{zeroshot,fewshot,fullshot}.py``) builds on this module.
 """
 
 import argparse
@@ -20,6 +20,7 @@ import pandas as pd
 import torch
 
 from tirex2 import TimeseriesType, load_model
+from tirex2.model.component.scaler import Scaler
 
 # GlucoseML_benchmark/ (repo root): holds glucofm_data.py and clarke/.
 MODEL_DIR = Path(__file__).resolve().parent
@@ -61,6 +62,43 @@ PREDICTION_INTERVALS: Dict[str, Tuple[float, float]] = {"PI80": (0.1, 0.9), "PI6
 PI_COLUMNS = [f"{name}_{stat}" for name in PREDICTION_INTERVALS for stat in ("coverage", "width")]
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class EvalSetup:
+    """Settings that differ between the zero-shot and the finetuned (few-shot, full-shot) evaluations."""
+
+    shot: str
+    results_root: Path
+    log_stem: str
+    tta_diff: bool
+    tta_sign_flip: bool
+    # (loc, scale) in mg/dL of the global normalization the model was finetuned with; None = checkpoint scaler.
+    glucose_scale: Optional[Tuple[float, float]] = None
+    context_hours: Tuple[int, ...] = tuple(INPUT_WINDOWS_HOURS)
+
+
+ZERO_SHOT = EvalSetup(
+    shot="zero-shot",
+    results_root=RESULTS_ROOT,
+    log_stem="predict_glucose_multiwindow_tirex2_zeroshot",
+    tta_diff=TTA_DIFF,
+    tta_sign_flip=TTA_SIGN_FLIP,
+)
+
+
+def finetuned_setup(shot: str) -> EvalSetup:
+    """Setup of the finetuned models: global glucose scale, no test-time augmentation."""
+    name = shot.replace("-", "")  # "few-shot" -> "fewshot"
+    return EvalSetup(
+        shot=shot,
+        results_root=MODEL_DIR / f"multi_horizon_results_tirex2_{name}",
+        log_stem=f"predict_glucose_multiwindow_tirex2_{name}",
+        tta_diff=False,
+        tta_sign_flip=False,
+        glucose_scale=(150.0, 56.0),
+        context_hours=(12,),
+    )
 
 
 # Results cache
@@ -349,6 +387,23 @@ class HorizonMetrics:
 WindowCovariates = Tuple[Optional[np.ndarray], Optional[np.ndarray]]
 
 
+class GlobalGlucoseScaler(Scaler):
+    """Normalize every series with one global glucose scale, ``(x - loc) / scale``.
+
+    The released TiRex-2 standardizes each window on its own, which hides the absolute glucose
+    level. The finetuned models use the same ``loc`` and ``scale`` (mg/dL) for every window, without arcsinh.
+    """
+
+    def __init__(self, loc: float, scale: float) -> None:
+        super().__init__(use_arcsinh=False)
+        self.global_loc, self.global_scale = float(loc), float(scale)
+
+    def scale(self, x: torch.Tensor):
+        loc = torch.full((*x.shape[:-1], 1), self.global_loc, dtype=x.dtype, device=x.device)
+        scale = torch.full_like(loc, self.global_scale)
+        return (x - loc) / scale, (loc, scale, None)
+
+
 def quantile_mean_weights(quantile_levels: Sequence[float]) -> np.ndarray:
     """Weights that turn the quantile forecasts into an estimate of the predictive mean.
 
@@ -612,14 +667,40 @@ METRICS_DESIRED_ORDER = [
 ]
 
 
-def add_common_arguments(parser: argparse.ArgumentParser, data_splits: Dict[str, Path] = DATA_SPLITS) -> None:
+def add_common_arguments(
+    parser: argparse.ArgumentParser,
+    data_splits: Dict[str, Path] = DATA_SPLITS,
+    setup: EvalSetup = ZERO_SHOT,
+) -> None:
     """Arguments for the model, data roots, windows and outputs."""
-    parser.add_argument(
-        "--model-name",
-        type=str,
-        default=MODEL_NAME,
-        help="HuggingFace model id or local directory to load.",
-    )
+    if setup.glucose_scale is None:
+        parser.add_argument(
+            "--model-name",
+            type=str,
+            default=MODEL_NAME,
+            help="HuggingFace model id or local directory to load.",
+        )
+    else:
+        parser.add_argument(
+            "--model-name",
+            type=str,
+            required=True,
+            help=(
+                f"Local directory (or HuggingFace id) of a TiRex-2 model finetuned {setup.shot}. Required: "
+                "the finetuned weights behind the reported results are not public (see tirex-2.md)."
+            ),
+        )
+        parser.add_argument(
+            "--glucose-scale",
+            type=float,
+            nargs=2,
+            metavar=("LOC", "SCALE"),
+            default=list(setup.glucose_scale),
+            help=(
+                "Global normalization (x - LOC) / SCALE in mg/dL, the one used in the finetuning "
+                f"(default: {setup.glucose_scale[0]:g} {setup.glucose_scale[1]:g})."
+            ),
+        )
     parser.add_argument(
         "--device",
         type=str,
@@ -674,8 +755,8 @@ def add_common_arguments(parser: argparse.ArgumentParser, data_splits: Dict[str,
         "--context-hours",
         type=int,
         nargs="+",
-        default=INPUT_WINDOWS_HOURS,
-        help=f"Context window(s) in hours (default: {INPUT_WINDOWS_HOURS}).",
+        default=list(setup.context_hours),
+        help=f"Context window(s) in hours (default: {list(setup.context_hours)}).",
     )
     parser.add_argument(
         "--horizons-minutes",
@@ -707,9 +788,9 @@ def add_common_arguments(parser: argparse.ArgumentParser, data_splits: Dict[str,
     )
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None, setup: EvalSetup = ZERO_SHOT) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Evaluate TiRex-2 on 5-minute CGM data for multiple context windows and horizons."
+        description=f"Evaluate TiRex-2 ({setup.shot}) on 5-minute CGM data for multiple context windows and horizons."
     )
     parser.add_argument(
         "--task",
@@ -717,7 +798,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default="eval",
         help="Run rolling-window evaluation (eval) or produce one latest forecast per participant (latest).",
     )
-    add_common_arguments(parser)
+    add_common_arguments(parser, setup=setup)
     parser.add_argument(
         "--data-source",
         choices=["csv", "hf"],
@@ -1002,16 +1083,20 @@ def write_metrics(
         LOGGER.info("Saved metrics to %s (+%d rows)", output_path, written)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> None:
-    args = parse_args(argv)
-    log_path = setup_logging()
+def main(argv: Optional[Sequence[str]] = None, setup: EvalSetup = ZERO_SHOT) -> None:
+    args = parse_args(argv, setup)
+    log_path = setup_logging(setup.results_root, setup.log_stem)
     LOGGER.info("Logging to %s", log_path)
 
     split_roots = {"train": args.data_root_train, "test": args.data_root_test}
 
     LOGGER.info("Loading TiRex-2 model '%s' (device=%s)", args.model_name, args.device)
     model = load_model(args.model_name, device=args.device)
-    LOGGER.info("Test-time augmentation: tta_diff=%s, tta_sign_flip=%s", TTA_DIFF, TTA_SIGN_FLIP)
+    if setup.glucose_scale is not None:
+        # load_model returns a wrapper that forwards attribute reads but not writes: set the scaler on the backbone.
+        model.model.scaler = GlobalGlucoseScaler(*args.glucose_scale)
+        LOGGER.info("Global glucose scale: (x - %g) / %g", *args.glucose_scale)
+    LOGGER.info("Test-time augmentation: tta_diff=%s, tta_sign_flip=%s", setup.tta_diff, setup.tta_sign_flip)
     pi_indices = interval_indices(model)
     point_weights = quantile_mean_weights(model.quantiles.tolist())
     LOGGER.info("Point forecast: weighted mean of the quantiles, weights=%s", [round(float(w), 4) for w in point_weights])
@@ -1023,8 +1108,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     allowed = set(args.datasets) if args.datasets is not None else None
     save_raw = args.save_raw_predictions and args.task == "eval"
     save_quantiles = args.save_quantile_predictions and args.task == "eval"
-    raw_dir = RESULTS_ROOT / "raw_predictions"
-    quantile_dir = RESULTS_ROOT / "quantile_predictions"
+    raw_dir = setup.results_root / "raw_predictions"
+    quantile_dir = setup.results_root / "quantile_predictions"
 
     for split_name in args.splits:
         output_suffix = "metrics" if args.task == "eval" else "latest_predictions"
@@ -1062,7 +1147,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             dataset_iter = ((p.name, p) for p in dataset_dirs)
 
         for dataset_name, dataset_payload in dataset_iter:
-            output_path = RESULTS_ROOT / f"{dataset_name}_{split_name}_{output_suffix}.csv"
+            output_path = setup.results_root / f"{dataset_name}_{split_name}_{output_suffix}.csv"
             cache_key_cols = (
                 EVAL_CACHE_KEY_COLS
                 if args.task == "eval"
@@ -1139,8 +1224,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                 model,
                                 [history],
                                 cfg.horizon_steps,
-                                tta_sign_flip=TTA_SIGN_FLIP,
-                                tta_diff=TTA_DIFF,
+                                tta_sign_flip=setup.tta_sign_flip,
+                                tta_diff=setup.tta_diff,
                             )[0]
                         except Exception as exc:
                             LOGGER.warning("%s: latest prediction failure (%s)", participant_id, exc)
@@ -1192,8 +1277,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     records,
                     raw_records,
                     quantile_records,
-                    tta_sign_flip=TTA_SIGN_FLIP,
-                    tta_diff=TTA_DIFF,
+                    tta_sign_flip=setup.tta_sign_flip,
+                    tta_diff=setup.tta_diff,
                 )
 
             write_prediction_rows(
