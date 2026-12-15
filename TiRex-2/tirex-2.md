@@ -79,7 +79,7 @@ python TiRex-2/predict_glucose_multiwindow_tirex-2_zeroshot.py --data-source hf 
 Fixed settings (not exposed as arguments):
 - test split, sliding windows with stride 1 step (5 min);
 - each window is scored at the last step of the horizon (`metric_mode final`);
-- point forecast = median quantile (0.5); prediction intervals PI80 (q0.1–q0.9) and PI60 (q0.2–q0.8);
+- point forecast = weighted mean of the 9 quantiles (weight 0.15 for q0.1 and q0.9, 0.1 for the others), an estimate of the predictive mean; prediction intervals PI80 (q0.1–q0.9) and PI60 (q0.2–q0.8);
 - test-time differencing off, test-time sign flip on.
 
 ## 4. Output
@@ -99,7 +99,7 @@ TiRex-2/multi_horizon_results_tirex2_zeroshot/
   predict_glucose_multiwindow_tirex2_zeroshot_<timestamp>.log
 ```
 
-- `quantile_predictions`: the same scored points as `raw_predictions`, with one extra column for each of the 9 quantiles of the model (`q10`, `q20`, ..., `q90`). The column `q50` equals `prediction`.
+- `quantile_predictions`: the same scored points as `raw_predictions`, with one extra column for each of the 9 quantiles of the model (`q10`, `q20`, ..., `q90`). `prediction` is their weighted mean, so it differs from the median `q50`.
 - `per_participant`: all metrics for each participant, context and horizon.
 - `summary`: mean and std over participants, for each dataset, "Overall (Open)" and "Overall (Total)".
 - `overall`: compact "Overall (Total)" table, `mean (std)` for each context and horizon.

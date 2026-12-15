@@ -56,8 +56,6 @@ SKIP_DATASET_DIRS = {"mixed"}
 
 DEFAULT_BATCH_SIZE = 256
 
-# Quantile level used as the point forecast (median).
-MEDIAN_QUANTILE = 0.5
 # {"PI80": (0.1, 0.9), ...}: central prediction intervals scored as coverage / width.
 PREDICTION_INTERVALS: Dict[str, Tuple[float, float]] = {"PI80": (0.1, 0.9), "PI60": (0.2, 0.8)}
 PI_COLUMNS = [f"{name}_{stat}" for name in PREDICTION_INTERVALS for stat in ("coverage", "width")]
@@ -351,6 +349,18 @@ class HorizonMetrics:
 WindowCovariates = Tuple[Optional[np.ndarray], Optional[np.ndarray]]
 
 
+def quantile_mean_weights(quantile_levels: Sequence[float]) -> np.ndarray:
+    """Weights that turn the quantile forecasts into an estimate of the predictive mean.
+
+    Each level stands for the probability mass around it: half the distance to each neighbouring
+    level, and the two outermost levels also take the tails. For 0.1 ... 0.9 this gives 0.15 for
+    the first and last level and 0.1 for the others.
+    """
+    levels = np.asarray(quantile_levels, dtype="float64")
+    edges = np.concatenate(([0.0], (levels[1:] + levels[:-1]) / 2, [1.0]))
+    return np.diff(edges).astype("float32")
+
+
 def default_device() -> str:
     if torch.backends.mps.is_available():
         return "mps"
@@ -408,7 +418,7 @@ def evaluate_subject_all_horizons(
     stride_steps: int,
     batch_size: int,
     metric_mode: str,
-    median_idx: int,
+    point_weights: np.ndarray,
     pi_indices: Dict[str, Tuple[int, int]],
     collect_raw: bool = False,
     quantile_columns: Optional[Sequence[str]] = None,
@@ -423,6 +433,7 @@ def evaluate_subject_all_horizons(
     first ``h`` steps. Only windows with enough contiguous data for ``h`` count for ``h``,
     so the result equals scoring each horizon on its own.
 
+    The point forecast is the mean of the quantiles weighted by ``point_weights`` (see ``quantile_mean_weights``).
     ``pi_indices`` maps each interval name to its (low, high) quantile rows.
     ``quantile_columns`` names the quantile rows of the forecast, in order (e.g. ``q10``, ``q50``).
     When given, every scored point is also stored with all its quantiles in ``quantile_rows``.
@@ -476,7 +487,7 @@ def evaluate_subject_all_horizons(
             return
 
         for start, q_pred in zip(batch_starts, quantile_preds):
-            pred_vec = q_pred[median_idx]
+            pred_vec = point_weights @ q_pred
             end = start + context_steps
             for h in horizon_steps_list:
                 if start > n - context_steps - h or int(contiguous_runs[start]) < context_steps + h - 1:
@@ -732,22 +743,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def quantile_indices(model) -> Tuple[int, Dict[str, Tuple[int, int]]]:
-    """Row of the median and (low, high) rows of each prediction interval in the model's quantiles."""
+def interval_indices(model) -> Dict[str, Tuple[int, int]]:
+    """(low, high) rows of each prediction interval in the model's quantiles."""
     quantile_levels = [round(q, 6) for q in model.quantiles.tolist()]
-    if MEDIAN_QUANTILE not in quantile_levels:
-        raise RuntimeError(
-            f"Median quantile {MEDIAN_QUANTILE} not in model quantiles {quantile_levels}"
-        )
-    median_idx = quantile_levels.index(MEDIAN_QUANTILE)
-    LOGGER.info("TiRex-2 quantiles=%s, median index=%d", quantile_levels, median_idx)
+    LOGGER.info("TiRex-2 quantiles=%s", quantile_levels)
     missing_q = {q for bounds in PREDICTION_INTERVALS.values() for q in bounds} - set(quantile_levels)
     if missing_q:
         raise RuntimeError(f"Prediction-interval quantiles {sorted(missing_q)} not in model quantiles {quantile_levels}")
-    pi_indices = {
+    return {
         name: (quantile_levels.index(lo), quantile_levels.index(hi)) for name, (lo, hi) in PREDICTION_INTERVALS.items()
     }
-    return median_idx, pi_indices
 
 
 def quantile_column_names(model) -> List[str]:
@@ -819,7 +824,7 @@ def evaluate_subject_contexts(
     quantile_completed_keys: Set[Tuple[object, ...]],
     save_quantiles: bool,
     quantile_columns: Sequence[str],
-    median_idx: int,
+    point_weights: np.ndarray,
     pi_indices: Dict[str, Tuple[int, int]],
     records: List[Dict[str, object]],
     raw_records: List[Dict[str, object]],
@@ -870,7 +875,7 @@ def evaluate_subject_contexts(
             stride_steps=stride_steps,
             batch_size=args.batch_size,
             metric_mode=args.metric_mode,
-            median_idx=median_idx,
+            point_weights=point_weights,
             pi_indices=pi_indices,
             collect_raw=save_raw,
             quantile_columns=quantile_columns if save_quantiles else None,
@@ -1007,7 +1012,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     LOGGER.info("Loading TiRex-2 model '%s' (device=%s)", args.model_name, args.device)
     model = load_model(args.model_name, device=args.device)
     LOGGER.info("Test-time augmentation: tta_diff=%s, tta_sign_flip=%s", TTA_DIFF, TTA_SIGN_FLIP)
-    median_idx, pi_indices = quantile_indices(model)
+    pi_indices = interval_indices(model)
+    point_weights = quantile_mean_weights(model.quantiles.tolist())
+    LOGGER.info("Point forecast: weighted mean of the quantiles, weights=%s", [round(float(w), 4) for w in point_weights])
     quantile_columns = quantile_column_names(model)
     quantile_file_columns = [*RAW_DESIRED_ORDER, *quantile_columns]
 
@@ -1128,13 +1135,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                             continue
 
                         try:
-                            preds = _batched_tirex_forecast(
+                            preds = point_weights @ _batched_tirex_forecast(
                                 model,
                                 [history],
                                 cfg.horizon_steps,
                                 tta_sign_flip=TTA_SIGN_FLIP,
                                 tta_diff=TTA_DIFF,
-                            )[0, median_idx]
+                            )[0]
                         except Exception as exc:
                             LOGGER.warning("%s: latest prediction failure (%s)", participant_id, exc)
                             continue
@@ -1180,7 +1187,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     quantile_completed_keys,
                     save_quantiles,
                     quantile_columns,
-                    median_idx,
+                    point_weights,
                     pi_indices,
                     records,
                     raw_records,

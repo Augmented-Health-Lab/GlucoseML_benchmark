@@ -1,6 +1,7 @@
 """TiRex-2 zero-shot evaluation on the GlucoFM benchmark.
 
 Stage 1 forecasts the test split with ``tirex2_common`` (test-time differencing off, sign flip on).
+The point forecast is the weighted mean of the 9 quantiles.
 Stage 2 scores the saved raw predictions for each participant and averages them over datasets.
 See ``tirex-2.md`` for usage, arguments and outputs.
 """
@@ -314,7 +315,7 @@ def compute_metrics(args: argparse.Namespace) -> None:
         LOGGER.info("Saved %s (%d rows)", path, len(df))
 
     with pd.option_context("display.width", 250, "display.max_columns", None):
-        print("\nTiRex-2 zero-shot (tta_diff off, sign flip on), Overall (Total), mean (std) over participants:")
+        print("\nTiRex-2 zero-shot (quantile mean, tta_diff off, sign flip on), Overall (Total), mean (std) over participants:")
         print(overall.to_string())
 
 
